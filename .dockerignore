@@ -1,0 +1,10 @@
+.git
+.mq-data
+sample-repo
+**/__pycache__
+**/*.pyc
+.venv
+venv
+tests
+*.md
+.gitignore

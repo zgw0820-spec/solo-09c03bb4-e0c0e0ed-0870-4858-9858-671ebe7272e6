@@ -1,0 +1,108 @@
+### ============================================================================
+### Local Git Merge Queue — API requests + simulated CI reports
+###
+### Works with the REST Client (VS Code) and JetBrains HTTP clients.
+### Values like {{t1}} / {{c1}} are meant to be copied from "GET /ci/tasks".
+### A fully automatic version lives in scripts/demo_ci.py.
+###
+### Sample SHAs can be resolved with:
+###   git -C sample-repo rev-parse feature-clean-a feature-clean-b \
+###       feature-shared-a feature-shared-b
+### ============================================================================
+
+@baseUrl = http://127.0.0.1:8000
+@shaA = PASTE_feature-clean-a_SHA_HERE
+@shaB = PASTE_feature-clean-b_SHA_HERE
+@t1 = T0001
+@c1 = PASTE_HEAD_CANDIDATE_SHA_FROM_GET_ci_tasks
+@t2 = T0002
+@c2 = PASTE_FOLLOWER_CANDIDATE_SHA_FROM_GET_ci_tasks
+
+### 0. Health check
+GET {{baseUrl}}/health
+
+### 1. Inspect the queue (also detects externally moved main and rebuilds)
+GET {{baseUrl}}/queue
+
+### 2. CI: query the (test_id, candidate_sha) pairs to test
+GET {{baseUrl}}/ci/tasks
+### only candidates still awaiting a report:
+GET {{baseUrl}}/ci/tasks?pending=true
+
+### 3. Enqueue the head submission (candidate based on main is built immediately)
+POST {{baseUrl}}/enqueue
+Content-Type: application/json
+
+{
+  "sha": "{{shaA}}"
+}
+
+### 4. Enqueue the follower (speculative candidate stacked on the head candidate)
+POST {{baseUrl}}/enqueue
+Content-Type: application/json
+
+{
+  "sha": "{{shaB}}"
+}
+
+### 5. Simulated CI report — follower succeeds EARLY.
+###    It is stored as passed_waiting and only adopted after the head lands.
+###    Both test_id AND candidate_sha must match the current candidate pair.
+POST {{baseUrl}}/ci/report
+Content-Type: application/json
+
+{
+  "test_id": "{{t2}}",
+  "candidate_sha": "{{c2}}",
+  "result": "success",
+  "note": "simulated CI: follower green before head"
+}
+
+### 6. Simulated CI report — head succeeds.
+###    main advances with compare-and-swap to c1, then the already-tested c2
+###    is adopted immediately (no retest / no new merge commit).
+POST {{baseUrl}}/ci/report
+Content-Type: application/json
+
+{
+  "test_id": "{{t1}}",
+  "candidate_sha": "{{c1}}",
+  "result": "success",
+  "note": "simulated CI: head green"
+}
+
+### 7a. Alternative: head FAILS. Head is returned; the follower candidate is
+###     invalidated and rebuilt from current main with a NEW test id.
+POST {{baseUrl}}/ci/report
+Content-Type: application/json
+
+{
+  "test_id": "{{t1}}",
+  "candidate_sha": "{{c1}}",
+  "result": "failure",
+  "note": "simulated CI: unit tests failed"
+}
+
+### 7b. A report against an invalidated pair is rejected with 409 stale_candidate.
+POST {{baseUrl}}/ci/report
+Content-Type: application/json
+
+{
+  "test_id": "{{t2}}",
+  "candidate_sha": "{{c2}}",
+  "result": "success"
+}
+
+### 8. Force external-main detection / candidate rebuild
+POST {{baseUrl}}/sync
+
+### 9. Inspect one entry (active or recent history)
+GET {{baseUrl}}/entries/E0001
+
+### 10. Third concurrent submission while two are active -> 409 queue_full
+POST {{baseUrl}}/enqueue
+Content-Type: application/json
+
+{
+  "sha": "feature-extra-c"
+}

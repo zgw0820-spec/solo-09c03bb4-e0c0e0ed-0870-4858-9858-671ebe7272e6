@@ -1,0 +1,13 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.venv/
+venv/
+
+# Local runtime state (Docker uses the mq-state named volume instead)
+.mq-data/
+
+# NOTE: ./sample-repo is intentionally kept on disk as the attached sample
+# repository; regenerate it with scripts/create_sample_repo.sh if needed.

@@ -1,0 +1,29 @@
+# Single-process merge queue service.
+# Usage:
+#   scripts/create_sample_repo.sh ./sample-repo   # optional; entrypoint also seeds
+#   docker compose up --build
+#   python3 scripts/demo_ci.py                    # simulated CI + API walkthrough
+services:
+  merge-queue:
+    build: .
+    image: local-merge-queue:1.0
+    container_name: merge-queue
+    ports:
+      - "8000:8000"
+    environment:
+      MQ_REPO_PATH: /data/repo
+      MQ_STATE_PATH: /data/state/queue-state.json
+      MQ_BASE_BRANCH: main
+      MQ_MAX_ENTRIES: "2"
+      MQ_WATCH_INTERVAL: "2"
+      # /data/repo is the disposable sample checkout, so keeping its worktree
+      # synchronized after ref landings is safe and makes inspection natural.
+      MQ_SYNC_WORKTREE: "1"
+    volumes:
+      - ./sample-repo:/data/repo
+      - mq-state:/data/state
+    restart: "no"
+    init: true
+
+volumes:
+  mq-state:
