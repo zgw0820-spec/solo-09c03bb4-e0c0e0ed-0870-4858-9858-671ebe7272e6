@@ -711,6 +711,99 @@ class MergeQueue:
                 "submitted_sha": cand.submitted_sha,
             }
 
+    # -- workspace claim pairing ------------------------------------------- #
+    # These are read/additive checks used by the workspace pool. They apply the
+    # exact same (test_id, candidate_sha) pairing rules as CI reports, but they
+    # never record a report or otherwise change the CI state machine.
+
+    def require_claimable_pair(
+        self, test_id: str, candidate_sha: str
+    ) -> dict[str, Any]:
+        """Validate a claim submission before a slot is allocated.
+
+        Raises the same error codes as /ci/report for unknown / mismatched /
+        stale pairs. On success returns a small immutable-ish info dict.
+        """
+        with self._lock:
+            actions: list[str] = []
+            self._require_repo_locked()
+            moved = self._sync_external_locked(actions)
+            settled = self._settle_locked(actions)
+            if moved or settled:
+                self._persist_locked()
+
+            entry, cand, in_history = self._find_test_locked(test_id)
+            if entry is None or cand is None:
+                raise NotFoundError(
+                    f"unknown test_id {test_id!r}", code="unknown_test_id"
+                )
+            if cand.candidate_sha != candidate_sha.strip():
+                raise ConflictError(
+                    "candidate_sha does not match test_id "
+                    f"{test_id}; claim refused",
+                    code="sha_mismatch",
+                    expected_candidate_sha=cand.candidate_sha,
+                )
+            if (
+                in_history
+                or entry.current_test_id != cand.test_id
+                or cand.state == CandidateState.INVALIDATED
+            ):
+                raise ConflictError(
+                    f"candidate {test_id} is no longer a current queue "
+                    "candidate; claim refused",
+                    code="stale_candidate",
+                    invalid_reason=cand.invalid_reason,
+                )
+            return {
+                "entry_id": entry.entry_id,
+                "position": next(
+                    (
+                        i + 1
+                        for i, e in enumerate(self.state.entries)
+                        if e.entry_id == entry.entry_id
+                    ),
+                    None,
+                ),
+                "test_id": cand.test_id,
+                "candidate_sha": cand.candidate_sha,
+                "base_sha": cand.base_sha,
+            }
+
+    def is_pair_current(
+        self, test_id: str, candidate_sha: str
+    ) -> tuple[bool, str | None]:
+        """Re-check a pair after checkout finished.
+
+        Runs the usual lazy external-main sync/settle first, so a main move
+        that happened during preparation invalidates the pair exactly as any
+        API call would observe. Never raises for state problems.
+        """
+        with self._lock:
+            try:
+                if self.git.is_git_repo():
+                    actions: list[str] = []
+                    changed = self._sync_external_locked(actions)
+                    changed = self._settle_locked(actions) or changed
+                    if changed:
+                        self._persist_locked()
+            except Exception:  # pragma: no cover - defensive currency check
+                logger.exception("currency recheck sync failed for %s", test_id)
+
+            entry, cand, in_history = self._find_test_locked(test_id)
+            if entry is None or cand is None:
+                return False, "unknown_test_id"
+            if cand.candidate_sha != (candidate_sha or "").strip():
+                return False, "sha_mismatch"
+            if in_history:
+                return False, "entry_finished"
+            if (
+                entry.current_test_id != cand.test_id
+                or cand.state == CandidateState.INVALIDATED
+            ):
+                return False, "stale_candidate"
+            return True, None
+
     # -- snapshots --------------------------------------------------------- #
 
     def snapshot_locked(self) -> dict[str, Any]:

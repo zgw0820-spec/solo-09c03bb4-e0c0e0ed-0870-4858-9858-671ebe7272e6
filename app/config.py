@@ -32,6 +32,24 @@ class Settings(BaseModel):
     #: dedicated sample checkout stays coherent with the moved ref.
     #: Disabled by default because it discards uncommitted tracked changes.
     sync_worktree: bool = False
+    #: Root directory that holds the fixed test-workspace slots
+    #: (``slot-1`` .. ``slot-N``). When None it defaults to
+    #: ``state_path.parent / "workspaces"`` so every deployment/test stack
+    #: gets an isolated directory.
+    workspace_dir: Path | None = None
+    #: Number of workspace directories kept for CI test delivery. The
+    #: requirement fixes this at two; preparing/cleaning slots count too.
+    workspace_slots: int = Field(default=2, ge=1)
+    #: Extra delay inside background preparation, for demos/race tests.
+    workspace_prep_delay: float = 0.0
+    #: How long a claim HTTP call waits for its own preparation before
+    #: returning a 503 (the claim keeps preparing and can be polled).
+    claim_wait_timeout: float = 120.0
+
+    def resolved_workspace_dir(self) -> Path:
+        if self.workspace_dir is not None:
+            return self.workspace_dir.expanduser().resolve()
+        return self.state_path.expanduser().resolve().parent / "workspaces"
 
 
 def load_settings() -> Settings:
@@ -55,4 +73,27 @@ def load_settings() -> Settings:
         ),
         sync_worktree=os.environ.get("MQ_SYNC_WORKTREE", "0")
         in ("1", "true", "True", "yes"),
+        workspace_dir=(
+            Path(
+                os.environ.get("MQ_WORKSPACE_DIR")
+                or os.environ.get("MQ_WORKSPACE_PATH")
+                or os.environ.get("MQ_WORKTREE_ROOT")
+                or os.environ.get("MQ_WORKTREE_DIR")
+            ).expanduser().resolve()
+            if (
+                os.environ.get("MQ_WORKSPACE_DIR")
+                or os.environ.get("MQ_WORKSPACE_PATH")
+                or os.environ.get("MQ_WORKTREE_ROOT")
+                or os.environ.get("MQ_WORKTREE_DIR")
+            )
+            else None
+        ),
+        workspace_slots=int(
+            os.environ.get("MQ_WORKSPACE_SLOTS")
+            or os.environ.get("MQ_WORKSPACE_COUNT")
+            or os.environ.get("MQ_MAX_WORKSPACES")
+            or "2"
+        ),
+        workspace_prep_delay=float(os.environ.get("MQ_WORKSPACE_PREP_DELAY", "0")),
+        claim_wait_timeout=float(os.environ.get("MQ_CLAIM_WAIT_TIMEOUT", "120")),
     )

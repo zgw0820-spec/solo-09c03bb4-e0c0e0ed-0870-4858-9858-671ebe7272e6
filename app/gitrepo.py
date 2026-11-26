@@ -197,3 +197,57 @@ class GitRepo:
             check=False,
         )
         return proc.returncode == 0
+
+    # -- linked worktrees (CI test directories) ---------------------------- #
+
+    def add_worktree_detached(self, path: Path | str, sha: str) -> None:
+        """Create an independent linked worktree with a detached HEAD at sha.
+
+        This never switches or resets the main worktree: ``git worktree add``
+        only registers a new linked checkout and populates ``path``.
+        """
+        path = str(path)
+        proc = self._run(
+            ["worktree", "add", "--detach", "--quiet", path, sha],
+            check=False,
+        )
+        if proc.returncode != 0:
+            raise GitError(
+                f"git worktree add {path} {sha[:12]} failed "
+                f"({proc.returncode}): {proc.stderr.strip() or proc.stdout.strip()}"
+            )
+
+    def remove_worktree(self, path: Path | str, *, force: bool = True) -> bool:
+        """Deregister and remove a linked worktree. Returns success."""
+        args = ["worktree", "remove"]
+        if force:
+            args.append("--force")
+        args.append(str(path))
+        proc = self._run(args, check=False)
+        return proc.returncode == 0
+
+    def prune_worktrees(self) -> None:
+        self._run(["worktree", "prune"], check=False)
+
+    def worktree_head(self, path: Path | str) -> str | None:
+        """Return HEAD commit of an arbitrary checkout directory."""
+        proc = subprocess.run(
+            ["git", "rev-parse", "--verify", "HEAD"],
+            cwd=str(path),
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        sha = proc.stdout.strip()
+        return sha or None
+
+    def worktree_is_detached(self, path: Path | str) -> bool:
+        proc = subprocess.run(
+            ["git", "symbolic-ref", "--quiet", "HEAD"],
+            cwd=str(path),
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        # symbolic-ref succeeds only when HEAD points at a branch ref.
+        return proc.returncode != 0

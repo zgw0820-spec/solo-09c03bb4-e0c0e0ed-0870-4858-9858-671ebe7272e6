@@ -13,6 +13,8 @@ services:
     environment:
       MQ_REPO_PATH: /data/repo
       MQ_STATE_PATH: /data/state/queue-state.json
+      MQ_WORKSPACE_DIR: /data/workspaces
+      MQ_WORKSPACE_SLOTS: "2"
       MQ_BASE_BRANCH: main
       MQ_MAX_ENTRIES: "2"
       MQ_WATCH_INTERVAL: "2"
@@ -22,8 +24,11 @@ services:
     volumes:
       - ./sample-repo:/data/repo
       - mq-state:/data/state
+      # The two fixed CI test directories (slot-1, slot-2) live here.
+      - mq-workspaces:/data/workspaces
     restart: "no"
     init: true
 
 volumes:
   mq-state:
+  mq-workspaces:

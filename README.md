@@ -16,6 +16,12 @@
 - 一旦发现 main 被外部推进，所有在队候选立即作废、按新基线重建并发放新
   `test_id`；任何针对作废候选（旧编号 / 旧 SHA）的回报一律 `409 stale_candidate`，
   不会再生效；
+- **两个 CI 测试目录的领取 / 归还 API**：执行器用 `request_id` +
+  `/ci/tasks` 配对的 `test_id`/`candidate_sha` 领取，返回 `claim_id` 与一个
+  HEAD 恰好检出该 SHA 的独立 `git worktree` 路径；请求号只分配一次，准备 /
+  清理中也占两席之一，准备不阻塞入队与 CI 回报，检出后候选失效则不交付并在
+  清理后才腾名额，已交付目录保留到凭领取号归还，清理失败可重试且旧领取号伤不到
+  复用目录的新领取（详见下文「CI 工作区领取 / 归还」）。
 - 队列状态持久化到 JSON，重启后自动恢复；停机期间 main 若被外部推进，
   重启时同样会检测并重建。
 
@@ -28,19 +34,21 @@
 
 ```
 app/
-  config.py    # 环境变量配置
-  models.py    # pydantic 状态/API 模型与状态枚举
-  gitrepo.py   # git plumbing 封装：merge-tree/commit-tree/update-ref CAS
-  queue.py     # 队列状态机、持久化、作废/重建/采用逻辑
-  main.py      # FastAPI 路由、错误码、watcher lifespan
+  config.py      # 环境变量配置（含 MQ_WORKSPACE_DIR / SLOTS）
+  models.py      # pydantic 状态/API 模型与状态枚举（含领取/归还模型）
+  gitrepo.py     # git plumbing：merge-tree/commit-tree/update-ref CAS/worktree
+  queue.py       # 队列状态机、持久化、作废/重建/采用 + 送测配对校验
+  workspaces.py  # 两个固定工作区槽位、请求号幂等、领取号代数与准备/清理状态机
+  main.py        # FastAPI 路由、错误码、watcher lifespan
 scripts/
   create_sample_repo.sh   # 生成样例仓库（干净特性/冲突对/外部推进分支）
   demo_ci.py               # 纯标准库：对真实运行服务模拟 CI 回报的完整演示
+  demo_workspaces.py       # 纯标准库：领取→核对 HEAD→幂等重放→归还完整演示
   run_selftest.sh          # 一键自测（缺依赖时自建 .venv）
 requests/
-  merge-queue.http         # 可直接发送的 API 请求 + 模拟 CI 回报
+  merge-queue.http         # API 请求 + CI 回报 + 领取/归还样例
 tests/
-  selftest.py              # 11 个关键流程 / 110 个断言（TestClient + 真实 git 仓库）
+  selftest.py              # 18 个关键流程 / 203 个断言（TestClient + 真实 git）
 Dockerfile
 docker-compose.yml
 entrypoint.sh              # 空目录自动播种样例仓库，然后单进程启动 uvicorn
@@ -68,15 +76,25 @@ docker compose up --build
 ```
 
 Compose 只有一个 `merge-queue` 服务，显式 `--workers 1`；
-`./sample-repo` 挂载为 `/data/repo`，队列状态放在命名卷 `mq-state`。
+`./sample-repo` 挂载为 `/data/repo`，队列状态放在命名卷 `mq-state`，
+两个测试工作区放在命名卷 `mq-workspaces`（`MQ_WORKSPACE_DIR=/data/workspaces`）。
 容器内开启了 `MQ_SYNC_WORKTREE=1`：因为 `/data/repo` 是一次性样例检出，
 每次落 main 后会 `git reset --hard` 同步工作区，方便直接 `git log` 查看。
 **默认（非 Docker）该选项关闭**，以免在真实仓库上清掉未提交的跟踪文件改动。
+领取流程本身从不 reset/checkout 原工作区，只 `git worktree add` 独立目录。
 
 模拟 CI 回报（另开终端，纯标准库脚本）：
 
 ```bash
 python3 scripts/demo_ci.py
+```
+
+领取 / 归还工作区的端到端演示（同样纯标准库）：
+
+```bash
+python3 scripts/demo_workspaces.py
+# 容器部署时，返回的是容器内路径 /data/workspaces/slot-1，脚本会自动改用
+# GET /claims/{id}/head 核对；也可按上面的 docker compose exec 命令直接核对。
 ```
 
 或按 `requests/merge-queue.http` 逐个发请求。
@@ -92,11 +110,13 @@ python3 -m venv .venv
 # 启动真实服务（指向样例仓库，状态写到 .mq-data/）
 MQ_REPO_PATH=./sample-repo \
 MQ_STATE_PATH=./.mq-data/demo.json \
+MQ_WORKSPACE_DIR=./.mq-data/workspaces \
 MQ_SYNC_WORKTREE=1 \
 .venv/bin/uvicorn app.main:app --port 8000 --workers 1
 
 # 另一个终端
 python3 scripts/demo_ci.py --base-url http://127.0.0.1:8000
+python3 scripts/demo_workspaces.py --base-url http://127.0.0.1:8000
 ```
 
 一键关键流程自测（全部使用 `/tmp` 下新建的一次性真实 git 仓库，不碰当前仓库）：
@@ -118,14 +138,31 @@ scripts/run_selftest.sh
 | `GET` | `/ci/tasks?pending=true` | CI 查询当前送测对：`test_id` + `candidate_sha`（含基线、位置） |
 | `GET` | `/ci/tasks/{test_id}` | 查询单个送测 |
 | `POST` | `/ci/report` | body `{"test_id","candidate_sha","result":"success|failure","note?"}` |
+| `POST` | `/ci/claim`（同义 `/claim`、`/claims`、`/workspaces`、`/ci/tasks/{test_id}/claim`） | 执行器领取工作区：body `{"request_id","test_id","candidate_sha"}` |
+| `POST` | `/claims/{claim_id}/return`（同义 `/return`、`/ci/return`、`DELETE /claims/{claim_id}`） | 凭领取号归还并清理工作区，清理失败可重试 |
+| `GET` | `/workspaces`（同义 `/claims`、`/slots`） | 两个固定槽位 + 本次运行全部领取记录与占用计数 |
+| `GET` | `/claims/{claim_id}` | 单条领取状态 |
+| `GET` | `/claims/{claim_id}/head` | 在目录内实跑 `git rev-parse HEAD` 并与候选 SHA 比对 |
 | `GET` | `/entries/{id}` | 单条目（含全部候选尝试与作废原因） |
-| `GET` | `/health` | 仓库 / main 是否就绪 |
+| `GET` | `/health` | 仓库 / main 是否就绪（含工作区占用） |
+
+领取请求体里的编号字段兼容常见写法：`request_id`（亦接受 `req_id` /
+`request_no` / `requestId`）、`test_id`（`testId`）、`candidate_sha`
+（`sha` / `candidateSha`）。成功返回（HTTP 200；显式 `"wait": false` 时
+准备中先回 202）包含 `claim_id`（领取号 `C0001`…）、`path`（亦以
+`workspace_path` / `workdir` / `directory` 等键给出同一绝对路径）、
+`head_sha`、`detached`、`slot`、`generation`、`status:"delivered"`。
 
 错误码（HTTP 状态 + `detail.code`）：
 
-- `404 unknown_test_id`
-- `409 sha_mismatch`：编号存在但候选 SHA 不配对
-- `409 stale_candidate`：候选已作废（基线外部移动 / 队首被退回后的连锁重建）
+- `404 unknown_test_id` / `404 unknown_claim`（旧运行的领取号不持久化）
+- `409 sha_mismatch`：编号存在但候选 SHA 不配对（领取与回报同一套校验）
+- `409 stale_candidate`：候选已作废 / 已不是队内现行候选
+- `409 request_id_conflict`：同一请求号提交了不同的送测对
+- `409 workspaces_full`：两个槽位都在 准备 / 已交付 / 清理失败 / 清理中
+- `500 checkout_failed`：`git worktree add` 或 HEAD 核对失败
+- `500 cleanup_failed`：归还清理失败，名额仍占用，可用原领取号重试
+- `503 claim_preparation_timeout`：等待自身准备超时（领取仍在后台，可轮询）
 - `409 result_already_recorded`：同一编号先报了相反结果
 - `409 queue_full` / `duplicate_entry` / `already_merged` / `repo_not_ready`
 - `422 invalid_commit`：SHA 在仓库中无法解析
@@ -158,6 +195,72 @@ POST /ci/report T1 C1 ok  -> CAS main: M0 -> C1 成功
 
 ---
 
+## CI 工作区领取 / 归还（整机只留两个目录）
+
+执行器从 `GET /ci/tasks` 取到配对的 `(test_id, candidate_sha)` 后，用自己的
+**请求号 `request_id`** 调 `POST /ci/claim`。服务在
+`MQ_WORKSPACE_DIR`（Compose 内为 `/data/workspaces`）下维护**两个固定槽位**
+`slot-1`、`slot-2`，每个都是用 `git worktree add --detach` 建出的**独立链接
+工作树**，HEAD 精确检出到候选 SHA（响应里的 `head_sha` 与
+`GET /claims/{id}/head` 可核对）。
+
+名额 / 状态机：
+
+```text
+                 领取（新 request_id，校验配对）
+  （无槽） 409 workspaces_full  ← 两个槽在 preparing/delivered/cleaning/cleanup_failed
+                 │ 占用一个槽
+                 ▼
+            preparing（后台 git worktree add + HEAD 核对；仍占名额）
+                 │
+        检出失败 / 检出后复核候选已非现行
+                 ▼
+            cleaning（清理目录与 worktree 登记，仍占名额）
+                 │ 清理成功 → failed（不交付，槽位释放）；清理失败 → cleanup_failed（仍占名额，可凭领取号重试清理）
+                 │ 检出成功且候选仍现行
+                 ▼
+            delivered（已交付，占名额；候选之后作废也不删目录）
+                 │ POST /claims/{claim_id}/return
+                 ▼
+            cleaning → returned（删目录、worktree remove --force + prune，槽位释放）
+```
+
+关键保证（均有自测覆盖）：
+
+- **一个请求号只分配一次**：相同 `request_id` 重放返回同一个 `claim_id` 与
+  同一路径（准备中则一起等结果）；同号但送测对不同 → `409 request_id_conflict`。
+  被拒的配对 / 满员请求不占用请求号，名额空出后可用原号重试。
+- **准备、清理都占两个名额之一**：`GET /workspaces` 的 `occupied/free` 与每个
+  槽位状态实时可见；只有清理成功才 `free`。
+- **准备不阻塞队列 API**：检出在独立守护线程执行，git I/O 与可注入的准备延迟 /
+  栅栏期间不持有队列锁或槽位锁；实测 2s 准备窗口内并发 `POST /enqueue`
+  ~0.03s 返回，`/ci/report`、`/health` 同样不等待。
+- **检出结束复核**：add + `rev-parse HEAD` 核对后，再用队列锁做一次
+  「是否仍是该条目现行且未作废候选」的检查（含惰性外部 main 同步）。
+  不满足就**不交付**，转入清理，清理完成才腾名额；同 `request_id` 之后重放的是
+  同一个 `stale_candidate` / `checkout_failed` 结果，不会二次分配。
+- **已交付目录归执行器**：即使外部推进 main 使候选作废，服务也绝不删 / 不改该
+  目录，HEAD 保持为当初的候选 SHA；执行器仍可凭 `claim_id` 正常归还。
+- **清理失败可重试 + 旧领取号安全**：清理报错返回 `500 cleanup_failed`，槽位
+  保持占用，用同一 `claim_id` 再调归还会重试。槽位是固定目录、会被新领取复用，
+  因此每个槽位带单调 `generation`；旧领取号的重复归还是幂等 no-op，真正执行
+  删除前还会校验「槽位当前仍属于该 claim+generation」，双重保证旧号删不到后来
+  分配的工作区。
+- **只管本次运行的领取**：领取记录 / 序号只在内存，不写队列 JSON；进程启动
+  （lifespan）会清掉两个固定槽位的上次残留并 `worktree prune`。重启后旧
+  `claim_id` → `404 unknown_claim`。队列本身的持久化与 CI 回报规则完全没改，
+  原仓库工作区 / HEAD / 索引也不被领取流程触碰（只用 linked worktree）。
+
+容器内核对 HEAD（Compose 已挂载 `mq-workspaces:/data/workspaces`）：
+
+```bash
+docker compose exec merge-queue git -C /data/workspaces/slot-1 rev-parse HEAD
+# 应等于 GET /ci/tasks 里的 candidate_sha；也可：
+curl -sS http://127.0.0.1:8000/claims/C0001/head
+```
+
+---
+
 ## 已做成什么
 
 - FastAPI 服务 + 上述全部接口，pydantic 校验，统一错误码。
@@ -169,44 +272,96 @@ POST /ci/report T1 C1 ok  -> CAS main: M0 -> C1 成功
 - 外部 main 推进的三重检测：每次 API 调用惰性同步、`POST /sync`、
   进程内 2s 守护轮询（间隔可用 `MQ_WATCH_INTERVAL` 调整/置 0 关闭）。
 - Dockerfile + docker-compose（单进程单 worker、healthcheck、状态命名卷、
-  空目录自动播种样例仓库、safe.directory 处理绑定挂载 UID 差异）。
-- 样例仓库生成脚本、`.http` 请求集、纯标准库可运行的 CI 模拟脚本。
+  空目录自动播种样例仓库、safe.directory 处理绑定挂载 UID 差异、
+  `mq-workspaces` 两目录命名卷）。
+- **两个 CI 工作区槽位的领取 / 归还 API**：`request_id` 幂等、`claim_id` +
+  linked `git worktree` 绝对路径、HEAD 精确检出候选 SHA；准备 / 清理占名额、
+  准备不阻塞队列 API、检出后现行性复核、清理失败可重试、领取号代数防旧号误删、
+  领取仅本次运行（详见上节）。
+- 样例仓库生成脚本、`.http` 请求集、纯标准库可运行的 CI 模拟脚本与
+  `demo_workspaces.py` 领取演示。
 
 ## 验过什么
 
-在本环境实际执行（系统 Python 无 fastapi，故在 `/tmp/mqvenv` 安装依赖；
-Docker CLI / daemon 在本环境不存在，**容器路径未能实际启动**）：
+在本环境实际执行（系统 Python 无 pip/fastapi/ensurepip，故用
+`python3 -m venv --without-pip /tmp/mqvenv` + `get-pip.py` 后安装
+`requirements-dev.txt`；Docker CLI / daemon 在本环境不存在，
+**容器路径未能实际启动**）：
 
-1. `tests/selftest.py`：**11 个场景、110 个断言全部通过**，覆盖：
-   - 干净双项入队、候选基线/双父结构、次项提前报绿 → 队首报绿后一次迁移中两项合入，
-     main 恰好等于原次项候选，且 E2 只有一次候选尝试（证明无重测）；
-   - 队首 CI 失败 → E1 退回、E2 旧候选作废、基于现行 main 发新编号重建，
-     旧回报 `409 stale_candidate`，新候选报绿后落地且 A 的内容不在 main；
-   - 外部推进造成队首冲突 → 队首 `rejected_conflict`，次项基于新 main 重建落地；
-   - 次项冲突先 `waiting_head`：队首失败后回到旧 main 干净合并并落地；
-     队首通过后重试仍冲突 → `rejected_conflict`，main 只含队首改动；
-   - 外部推进使两个候选全部重建，以及 `stale_candidate / sha_mismatch /
-     unknown_test_id` 三种配对校验；
-   - 容量 2、非法 SHA、重复入队、已合入提交；
-   - 重启后状态恢复 + 跨重启采用提前报绿的结果；停机期间外部推进 →
-     重启即重建，旧编号回报被拒；
-   - CAS 原语：基线过期时 `update-ref` 失败且 main 不变；
-   - 仓库目录缺失时 `/health` 为 degraded、`/enqueue` 返回 `repo_not_ready`；
-   - 次项提前**报红**的两条分支：队首通过 → 采用红结果退回次项；
-     队首失败 → 红结果一并作废、重建后可重新报绿落地。
-2. 用真实 `uvicorn`（非 TestClient）起服务，跑通 `scripts/demo_ci.py`
-   的 happy + rebuild 两套演示；用 `git log --graph` 核对了真实合并拓扑。
-3. 实测后台 watcher：入队后从仓库外部移动 main，**未发任何请求**，
-   约 1s 后日志出现 `main moved externally ... rebuilding`，
-   CI 编号从 `T0006` 自动换成基于新 main 的 `T0007`。
-4. `bash -n` 校验 shell 脚本、`py_compile` 校验全部 Python、
-   YAML 解析校验 `docker-compose.yml` 结构。
+1. `tests/selftest.py`：**18 个场景、203 个断言全部通过**（自定义 runner 与
+   `pytest tests/selftest.py` 均为 18 passed）。原有 11 个队列场景 / 110 断言
+   全绿、无回归；新增 T12–T18 覆盖：
+   - **T12（HTTP）** 领取返回 C0001 + `slot-1` 路径，真实
+     `git -C <path> rev-parse HEAD` 等于候选 SHA、HEAD 为 detached、
+     `/claims/{id}/head` 核对 `matches:true`；同 `request_id` 重放同号同路径、
+     同号不同对 → `request_id_conflict`；第二领取占 slot-2、第三 →
+     `workspaces_full`；`unknown_test_id` / `sha_mismatch` 不占槽；
+     归还删目录、重复归还幂等；新领取复用 slot-1（C0003），**旧 C0001 归还
+     动不到 C0003**；`DELETE /workspaces/{id}` 同义。
+   - **T13** 用栅栏让首个检出停在 preparing：槽位已占 1、第二槽照常交付、
+     第三领取 `workspaces_full`；让 C0002 清理停在 cleaning：两槽仍占满、
+     新领取被拒，放行清理后才释放名额。
+   - **T14** 检出完成后、现行性复核前用栅栏卡住，从仓库外部推进 main 并
+     `sync()`：放行后领取以 `stale_candidate` 拒绝、记录 `failed` 且
+     `delivered=false`、目录已清、**清理完成后 occupied 才归 0**；同
+     `request_id` 重放同一 stale 结果；新编号候选可凭新请求号正常领取。
+   - **T15** monkeypatch `worktree add` 真的抛错 → `500 checkout_failed`、
+     failed+已清理、名额释放；注入首次清理抛错 → `500 cleanup_failed`、
+     目录仍在、槽位 `cleanup_failed` 仍占名额；同 `claim_id` 重试成功并释放；
+     新领取 C0003 以 generation 3 复用 slot-1，旧 C0002 的归还与内部清理例程
+     都被幂等 / 代数守卫拦下，C0003 工作区与 HEAD 完好。
+   - **T16** 准备栅栏期间实测 `queue.enqueue(B)` < 2s 完成并建好 E2 候选、
+     `submit_report` 提前报绿 < 2s 完成、HTTP `/health` < 2s 响应；放行后
+     领取正常 delivered。
+   - **T17** 领取后原仓库 `main` 不变、`status --porcelain` 干净、仍在 main
+     分支；新建 `WorkspaceManager` 并 `reset_for_run()`（模拟重启）清掉残留
+     slot 目录、领取表为空、旧 `claim_id` → `UnknownClaimError`。
+   - **T18** 交付后外部推进 main 使旧 T1 回报变 `stale_candidate`，但领取记录
+     仍 delivered、目录与 HEAD 原样保留、HEAD 核对仍 matches；凭领取号归还
+     后才删除。
+2. 用真实 `uvicorn`（非 TestClient）多次起服务（端口 8123–8126，全部指向
+   `/tmp` 下一次性仓库 / 状态 / 工作区），额外实测：
+   - 手工 curl 跑通 领取→HEAD 核对→幂等重放→归还→slot-1 复用→旧号安全→
+     `unknown_claim 404` 全链路；`scripts/demo_workspaces.py`
+     输出 `WORKSPACE DEMO COMPLETED`。
+   - **真实 HTTP 并发不阻塞**：`MQ_WORKSPACE_PREP_DELAY=2` 时领取耗时
+     2.025s，期间并发 `POST /enqueue` 仅 **0.027s** 返回 201，
+     `GET /workspaces` 显示 `occupied 1 / preparing`。
+   - **真实文件系统清理失败 + 重试**：把工作区 `chmod -R a-w`（以非 root
+     uid 1000 运行）后归还 → `500 cleanup_failed`、目录仍在、槽位
+     cleanup_failed/occupied；未修权限再试仍 500；`chmod -R u+w` 后用**同一
+     claim_id** 重试 → 200 returned、目录删除、名额归 0。
+   - **真实进程重启**：留一个 delivered 目录后 kill 旧进程、用相同
+     `MQ_STATE_PATH` / `MQ_WORKSPACE_DIR` 起新进程 → 启动即清掉残留 slot、
+     claims=0、旧 `C0003` 归还 `404 unknown_claim`，而队列状态与 T1 配对仍在。
+   - `?wait=false` 立即 202 + `preparing`，轮询 `/claims/{id}` 最终
+     `delivered`，HEAD matches。
+   - 嵌套路由 `/ci/tasks/{test_id}/claim`、别名字段 `req_no/testId/sha`、
+     OpenAPI schema（31 个 claim/return/workspace 相关路径）均实测可用。
+3. 原有真实服务演示仍然成立：跑通过 `scripts/demo_ci.py` happy + rebuild
+   两套演示；用 `git log --graph` 核对了真实合并拓扑；实测过后台 watcher
+   外部移动 main 自动换编号。
+4. `bash -n` 校验全部 shell 脚本、`py_compile` 校验全部 Python、
+   YAML 解析校验 `docker-compose.yml`（services + `mq-state`/`mq-workspaces`
+   两个卷）；`scripts/run_selftest.sh` 通过 `.venv` 软链到已装好依赖的
+   `/tmp/mqvenv` 实跑为 `ALL SELF-TESTS PASSED (203 ... 18 scenarios)`。
 
 ## 还缺什么 / 已知限制
 
-- **Docker 镜像构建与 `docker compose up` 未在本环境实跑**（没有 docker CLI/daemon）；
-  已做 Dockerfile/compose/YAML/脚本静态校验，容器内启动命令等价于已实测的
-  uvicorn 命令，但首次构建仍建议在有 Docker 的机器上验证一次。
+- **Docker 镜像构建与 `docker compose up` 未在本环境实跑**（没有 docker
+  CLI/daemon、`/var/run/docker.sock` 不存在）；已做 Dockerfile / compose
+  YAML / `bash -n entrypoint.sh` 静态校验，并用等价的真实 uvicorn + git
+  命令在本机验证了容器内会执行的同一流程（含 `git -C <worktree> rev-parse
+  HEAD` 与 `safe.directory '*'` 配置项，git 2.39 接受该写法）。首次在有
+  Docker 的机器上仍建议 `docker compose up --build` 后按 `.http` 第 11–16 节
+  与 `docker compose exec merge-queue git -C /data/workspaces/slot-1
+  rev-parse HEAD` 复核一次。
+- 领取记录按需求**不持久化**：服务重启后旧 `claim_id` 一律 404，且启动会删除
+  两个固定槽位的上次残留目录（设计如此，因为「只管理本次运行的领取」）。
+  若执行器跨服务重启持有领取号，需要重新用新请求号领取。
+- 工作区槽位数默认 2（`MQ_WORKSPACE_SLOTS` 可调），但目录固定名为
+  `slot-1..N` 并在归还后被后续领取复用；隔离旧号靠内存领取表 + 槽位代数，
+  不是一次性目录名。
 - 没有鉴权 / 多租户 / HTTPS；默认信任能访问端口的调用方（CI 回报也不验签），
   面向本机或内网演示。生产化需要加 token 或 mTLS。
 - 只跟踪 `MQ_BASE_BRANCH`（默认 main）；没有远程 push / PR 集成，

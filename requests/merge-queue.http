@@ -106,3 +106,90 @@ Content-Type: application/json
 {
   "sha": "feature-extra-c"
 }
+
+### ============================================================================
+### Workspace claim / return (CI executor -> one of the two build directories)
+###
+### Flow: GET /ci/tasks, copy a paired (test_id, candidate_sha) below, choose a
+### unique request_id. A successful 200 returns claim_id + an absolute "path"
+### that is a real linked git worktree with detached HEAD == candidate_sha.
+### The same request_id is allocated only once (retries replay the claim).
+### ============================================================================
+
+@requestId = req-0001
+@claimId = C0001
+
+### 11. Claim a workspace (action-style alias; POST /claims works too)
+POST {{baseUrl}}/ci/claim
+Content-Type: application/json
+
+{
+  "request_id": "{{requestId}}",
+  "test_id": "{{t1}}",
+  "candidate_sha": "{{c1}}"
+}
+
+### 11b. REST-style equivalent
+POST {{baseUrl}}/claims
+Content-Type: application/json
+
+{
+  "request_id": "req-rest-0001",
+  "test_id": "{{t1}}",
+  "candidate_sha": "{{c1}}"
+}
+
+### 11c. Claim without waiting for preparation (returns 202 + "preparing";
+###      poll GET /claims/{claimId} until status is delivered/failed).
+POST {{baseUrl}}/claims?wait=false
+Content-Type: application/json
+
+{
+  "request_id": "req-async-0001",
+  "test_id": "{{t1}}",
+  "candidate_sha": "{{c1}}",
+  "wait": false
+}
+
+### 12. Inspect both fixed slots + every claim of this run
+GET {{baseUrl}}/workspaces
+
+### 12b. Alias
+GET {{baseUrl}}/claims
+
+### 13. Inspect one claim
+GET {{baseUrl}}/claims/{{claimId}}
+
+### 14. Verify the workspace HEAD over HTTP (runs git rev-parse in the dir)
+GET {{baseUrl}}/claims/{{claimId}}/head
+
+### 15. Verify HEAD from a shell / inside the Compose container:
+###   docker compose exec merge-queue git -C /data/workspaces/slot-1 rev-parse HEAD
+###   (the printed SHA must equal {{c1}}; "git -C ... status" stays clean)
+
+### 16. Return the workspace by claim id (directory + worktree registration are
+###     removed and the slot frees). Repeating this is an idempotent no-op and
+###     an old claim id can never remove a slot allocated to a newer claim.
+POST {{baseUrl}}/claims/{{claimId}}/return
+
+### 16b. Body-style equivalent (also POST /ci/return or POST /return)
+POST {{baseUrl}}/return
+Content-Type: application/json
+
+{
+  "claim_id": "{{claimId}}"
+}
+
+### 16c. REST/DELETE equivalent
+DELETE {{baseUrl}}/claims/{{claimId}}
+
+### 17. A third workspace claim while both slots are preparing/delivered/
+###     cleaning -> 409 workspaces_full (preparing and cleaning occupy slots)
+POST {{baseUrl}}/claim
+Content-Type: application/json
+
+{
+  "request_id": "req-too-many",
+  "test_id": "{{t2}}",
+  "candidate_sha": "{{c2}}"
+}
